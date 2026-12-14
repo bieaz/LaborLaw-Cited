@@ -1,0 +1,28 @@
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv*/
+venv/
+env/
+
+# ===== 密钥与配置（绝不能提交）=====
+.env
+.env.local
+*.key
+
+# ===== 编辑器 =====
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# ===== 项目产物 =====
+output/
+*.mp4
+*.wav
+*.log
+.pytest_cache/
+
+# ===== 框架运行期文件（ms-agent 自动生成的会话记录）=====
+.ms_agent/

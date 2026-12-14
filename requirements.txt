@@ -1,0 +1,25 @@
+# === LLM / Agent ===
+# ModelScope-Agent（MS-Agent）框架：作业硬性要求。版本固定，保证老师机器与本地一致
+ms-agent==1.7.0
+# 自管 function calling 循环用（backend=openai_compat）
+# 必须 <2：openai 2.x/3.x 底层改用 httpx2，会把 httpx.Timeout 传给 ms-agent 1.7.0
+# 内部的 openai client，直接 TypeError 崩在 prepare_llm（2026-12-14 实测）
+openai>=1.30.0,<2
+# DashScope 原生 SDK（备用直连）
+dashscope>=1.20.0
+
+# === 检索 ===
+# 中文分词，用于知识库关键词检索打分
+jieba>=0.42.1
+
+# === 前端 ===
+streamlit>=1.28.0
+
+# === 数据 / 工具 ===
+pandas>=2.0.0
+numpy>=1.24.0
+requests>=2.31.0
+python-dotenv>=1.0.0
+
+# === 测试 ===
+pytest>=7.4.0

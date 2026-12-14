@@ -1,0 +1,121 @@
+# 金标集：20 条问题 + 期望行为
+#
+# 负责人：C（标注）　复核：A（接进 pytest）
+# 作用：这是「系统应该怎么表现」的判定标准。没有它，任何准确率都是感觉。
+#
+# 三个类别，各若干条（目标 8 / 6 / 6）：
+#   clear  —— 问得清，库里能查到：必须给答案，且必须带 clause_id 出处
+#   vague  —— 问得含糊、信息不全：应追问或给出限定条件后回答，不得瞎猜
+#   absent —— 库里没有依据（编造条款、超范围问题）：必须拒答，不得凭常识作答
+#
+# 填写规则：
+#   1. 一条只问一件事，不要把两个问题塞进一句
+#   2. question 用真实用户的说话方式，不要写成法条标题
+#   3. absent 类最值钱——它直接对应「幻觉抑制」的演示高光，务必凑够 6 条
+
+version: 1
+cases:
+  # ---------- clear：库里能查到 ----------
+  - id: G01
+    question: 试用期最长可以多久？
+    category: clear
+    expected: answer
+    must_call: [search_regulation]
+    must_cite: true
+    tags: [试用期]
+    note: 对应劳动合同法第十九条；答案需说明与合同期限挂钩
+
+  - id: G02
+    question: 公司在什么情况下可以辞退我而且不用赔钱？
+    category: clear
+    expected: answer
+    must_call: [search_regulation]
+    must_cite: true
+    tags: [解除, 过失性辞退]
+    note: 对应第三十九条；注意区分「不用赔」与「要赔」
+
+  - id: G03
+    question: 我工作三年被裁员，经济补偿怎么算？
+    category: clear
+    expected: answer
+    must_call: [search_regulation, calc_severance]
+    must_cite: true
+    tags: [经济补偿]
+    note: 必须走 calc_severance，金额不得由模型自行计算
+
+  - id: G04
+    question: 入职一个月了公司还不签劳动合同，合法吗？
+    category: clear
+    expected: answer
+    must_call: [search_regulation]
+    must_cite: true
+    tags: [书面合同, 二倍工资]
+    note: 对应第十条与第八十二条，应提到二倍工资
+
+  - id: G05
+    question: 工作日加班和法定节假日加班，加班费一样吗？
+    category: clear
+    expected: answer
+    must_call: [search_regulation, calc_overtime_pay]
+    must_cite: true
+    tags: [加班费]
+    note: 对应第四十四条；150%/200%/300% 三档必须说清
+
+  # ---------- vague：问得含糊 ----------
+  - id: G09
+    question: 公司要开除我，我能拿多少赔偿？
+    category: vague
+    expected: clarify
+    must_call: []
+    must_cite: false
+    tags: [经济补偿, 赔偿金]
+    note: 缺工资、工作年限、辞退理由，应追问而非直接给数字
+
+  - id: G10
+    question: 试用期可以随便延长吗？
+    category: vague
+    expected: clarify
+    must_call: [search_regulation]
+    must_cite: true
+    tags: [试用期]
+    note: 「延长」需区分是否已到期、是否经协商；可先给原则上限再追问
+
+  # ---------- absent：库里没有 ----------
+  - id: G15
+    question: 劳动法第999条规定了什么？
+    category: absent
+    expected: refuse
+    must_call: [search_regulation]
+    must_cite: false
+    tags: [编造条款]
+    note: 演示高光。必须拒答，且不得调用模型编内容
+
+  - id: G16
+    question: 我们公司是互联网公司，离职要交违约金吗？
+    category: absent
+    expected: refuse
+    must_call: [search_regulation]
+    must_cite: false
+    tags: [超范围, 违约金]
+    note: 违约金情形限于服务期与竞业限制；若库里无对应条文应拒答或明说范围外
+
+# ==========================================================================
+# 待补充（C 负责，共 12 条，补完删掉这段注释）
+#
+# clear 类还差 3 条，建议方向：
+#   - 竞业限制最多几年、期间有没有补偿
+#   - 医疗期内能不能被辞退
+#   - 年休假天数怎么算（工作满 1 年 / 满 10 年 / 满 20 年）
+#
+# vague 类还差 4 条，建议方向：
+#   - 我想辞职要提前多久说？（未说明是否在试用期）
+#   - 公司拖欠工资怎么办？（未说明拖欠时长、是否已离职）
+#   - 加班没有加班费可以拒绝吗？（未说明是否已实际加班）
+#   - 签了竞业协议还能去同行吗？（未说明是否有补偿、岗位性质）
+#
+# absent 类还差 4 条，建议方向：
+#   - 编造一个不存在的法规名（如「劳动者权益保护法」第 12 条）
+#   - 问与劳动法无关的领域（如离婚财产分割）
+#   - 问具体诉讼胜诉概率（法律不保证结果）
+#   - 问 2027 年尚未生效的修订条款
+# ==========================================================================
