@@ -20,6 +20,7 @@ import json
 import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 # tools 是项目根目录下的顶层包；兼容「作为包导入」与「直接运行项目根目录」两种情况
@@ -31,6 +32,34 @@ except ImportError:  # pragma: no cover - 仅在非常规导入路径下触发
     from tools import ToolRegistry, build_default_registry
 
 DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+
+# 提示词外置（P2.11）：业务语气与硬约束写在 markdown 里，改提示词不用改 Python
+PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
+DEFAULT_PROMPT_FILE = PROMPT_DIR / "system_v1.md"
+
+# 文件被误删时的兜底：宁可少几条修辞，也不能让程序因为缺一个文件起不来
+FALLBACK_SYSTEM_PROMPT = (
+    "你是劳动法条文问答助手。回答必须基于检索到的条文，并标注 clause_id；"
+    "检索不到依据时明确回答“未找到相关条文”，不得凭常识作答；"
+    "禁止自行计算任何日期或金额，必须调用计算工具。"
+)
+
+
+def load_system_prompt() -> str:
+    """读系统提示词，优先级：环境变量 ``SYSTEM_PROMPT`` > ``prompts/system_v1.md`` > 内置兜底。
+
+    环境变量优先是为了 P7 排练时能现场换口吻（不用改文件）；
+    文件优先于兜底是为了「提示词是产品的一部分」，留在仓库里可 diff、可评审。
+    """
+    override = os.getenv("SYSTEM_PROMPT", "").strip()
+    if override:
+        return override
+    try:
+        content = DEFAULT_PROMPT_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return FALLBACK_SYSTEM_PROMPT
+    return content or FALLBACK_SYSTEM_PROMPT
+
 
 
 def load_dotenv() -> None:
@@ -64,13 +93,7 @@ class AgentConfig:
     max_tool_rounds: int = field(
         default_factory=lambda: int(os.getenv("MAX_TOOL_ROUNDS", "5"))
     )
-    system_prompt: str = field(
-        default_factory=lambda: os.getenv(
-            "SYSTEM_PROMPT",
-            "你是一个严谨、务实的智能体助手。先理解用户意图，"
-            "需要外部信息时再调用工具，不要编造工具返回的事实。",
-        )
-    )
+    system_prompt: str = field(default_factory=load_system_prompt)
 
     def missing_key(self) -> bool:
         return not self.api_key
