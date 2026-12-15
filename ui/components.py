@@ -24,26 +24,46 @@ def render_answer(answer: str) -> None:
 
 
 def render_refusal(reason: str) -> None:
-    """渲染「暂不回答」。
+    """渲染「暂不回答」卡片（P5.4）：说明为什么拒 + 建议下一步。
 
     和普通报错的区别：拒答是**设计好的结果**（没依据就不答），要给用户
-    下一步怎么办；报错是事故，只解释原因。P5.4 会把它升级成带建议的卡片。
+    下一步怎么办；报错是事故，解释原因并提示检查配置/网络。
     """
-    st.warning(f"**暂不回答**\n\n{reason or '未找到可依据的条文。'}", icon="⚠️")
+    text = (reason or "").strip() or "未找到可依据的条文，这个问题我暂时不能回答。"
+    with st.container(border=True):
+        st.markdown("#### ⚠️ 暂不回答")
+        st.markdown(text)
+        if any(key in text for key in ("超时", "API_KEY", "DASHSCOPE", "Key", "知识库暂时", "网络")):
+            st.markdown("**下一步**：请检查 `.env` 里的 `DASHSCOPE_API_KEY` 与网络连接后重试。")
+        else:
+            st.markdown(
+                "**下一步**：换个更具体的问法（例如「试用期最长可以多久？」），"
+                "或补充工资、工作年限、合同期限等条件后重试。"
+            )
 
 
 def render_trace(trace: Optional[List[Dict[str, Any]]]) -> None:
-    """渲染工具调用轨迹（P5.8 接入）。
+    """渲染工具调用轨迹（P5.8）。
 
-    ``trace`` 每条形如 ``{"tool": "search_regulation", "args": {...}, "summary": "命中 3 条"}``。
-    为空时**什么都不渲染**——P2 阶段还没有轨迹数据，界面必须和之前一模一样。
+    ``trace`` 每条形如 ``{"tool": "search_regulation", "args": {...}, "summary": "命中 3 条"}``，
+    可选 ``"source"`` 标明来源（规则门预检索 / 模型调用 / 框架调用）。
+    为空时**什么都不渲染**——没有工具调用就不显示空面板。
     """
     if not trace:
         return
+    source_labels = {
+        "rule_gate": "规则门预检索",
+        "model": "模型调用",
+        "ms_agent": "框架调用",
+    }
     with st.expander(f"🔍 工具调用轨迹（{len(trace)} 次）", expanded=False):
         for index, step in enumerate(trace, start=1):
             tool = step.get("tool", "unknown")
-            st.markdown(f"**{index}. `{tool}`**")
+            source = source_labels.get(step.get("source", ""), "")
+            title = f"**{index}. `{tool}`**"
+            if source:
+                title += f" · {source}"
+            st.markdown(title)
             args = step.get("args", {})
             st.caption(f"入参：{json.dumps(args, ensure_ascii=False, default=str)}")
             summary = step.get("summary")

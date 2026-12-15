@@ -20,19 +20,23 @@ import asyncio
 import json
 import logging
 import os
+import re
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # tools 是项目根目录下的顶层包；兼容「作为包导入」与「直接运行项目根目录」两种情况
 try:
     from tools import ToolRegistry, build_default_registry
+    from tools.citation import verify_citation
 except ImportError:  # pragma: no cover - 仅在非常规导入路径下触发
     import sys
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from tools import ToolRegistry, build_default_registry
+    from tools.citation import verify_citation
 
 DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
@@ -61,6 +65,41 @@ DEFAULT_ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 REFUSAL_TEXT = (
     "未找到相关条文：当前知识库中没有可以依据的规定，我不能凭常识或推测回答。"
     "可以换个说法再问一次，或咨询当地劳动保障部门。"
+)
+
+# P5 规则层扩展：三类明确越界的问题在检索前就拒答（金标 G16 / G19 / G20）
+REPEALED_LAW_TEXT = (
+    "《企业职工奖惩条例》等已经废止的法规不能再作为处理依据。"
+    "知识库只收录现行有效的劳动法律法规条文，我不能依据已废止的法规回答。"
+)
+OUTCOME_PREDICTION_TEXT = (
+    "我不能预测劳动仲裁或诉讼的胜负结果，也不出具法律意见或个案结论。"
+    "可以帮你梳理相关的法定条文、举证要点或申请时效。"
+)
+UNENACTED_LAW_TEXT = (
+    "知识库只收录现行有效的法律文本，对尚未生效的修订传闻没有依据，"
+    "我不能据此推算赔偿标准。请以全国人大或官方公布的法律文本为准。"
+)
+EMPTY_INPUT_TEXT = "请输入具体问题，例如：试用期最长可以多久？"
+
+# 引用校验不通过时的降级文案（第三层：生成后校验）
+CITATION_FALLBACK_TEXT = (
+    "本次回答没有通过引用校验：答案中出现了未在本次检索结果里的条文编号，"
+    "已按规则拦截，不能作为依据。请换个说法再问一次，或把问题拆得更具体。"
+)
+
+# 越界意图规则：写成通用模式而不是写死金标题，避免误伤正常问题。
+# 1) 已废止：只匹配明确提到废止的表述；
+# 2) 结果预测：要求「仲裁/诉讼/官司」语境或直接的「能赢吗」类问句（不单凭「胜算」二字）；
+# 3) 未生效修订：带年份的条目在函数里按当前年份判断（过去的修订是正常问题，不拒）。
+_REPEALED_RE = re.compile(r"已经?废止|废止的")
+_OUTCOME_RE = re.compile(
+    r"(?:仲裁|诉讼|官司|打官司|起诉).{0,12}(?:能赢|会赢|赢吗|能胜诉|胜诉|胜算|胜诉率)|"
+    r"能赢吗|会赢吗|能胜诉吗"
+)
+_YEAR_REVISION_RE = re.compile(r"(?P<year>20\d{2})\s*年.{0,15}修订")
+_FUTURE_REVISION_RE = re.compile(
+    r"听说.{0,20}(?:修订|废止)|修订后.{0,15}(?:翻倍|提高|增加|变化|上涨)"
 )
 
 # 提示词外置（P2.11）：业务语气与硬约束写在 markdown 里，改提示词不用改 Python
@@ -189,6 +228,156 @@ def _timeout_message(timeout: float) -> str:
     )
 
 
+def _is_auth_error(exc: BaseException) -> bool:
+    """识别错 Key / 401 未授权（openai 与 ms-agent 包装异常都按类名/状态码/消息兜底）。"""
+    status = getattr(exc, "status_code", None)
+    if status == 401:
+        return True
+    name = type(exc).__name__.lower()
+    if any(key in name for key in (
+        "authentication", "unauthorized", "permissiondenied", "invalidapikey",
+    )):
+        return True
+    message = str(exc).lower()
+    return (
+        "invalid_api_key" in message
+        or "incorrect api key" in message
+        or ("401" in message and ("invalid" in message or "unauthorized" in message))
+    )
+
+
+def _auth_message() -> str:
+    return (
+        "DASHSCOPE_API_KEY 无效或无权限（401）。"
+        "请检查 .env 里的 Key 是否填写正确、账号是否已开通所选模型。"
+    )
+
+
+def _parse_payload(raw: Any) -> Any:
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return raw
+    return raw
+
+
+def _summarize_tool_result(tool_name: str, raw_result: Any) -> str:
+    """工具轨迹里的一行结果摘要（不给模型看，供界面/P5.8 展开）。"""
+    payload = _parse_payload(raw_result)
+    if isinstance(payload, dict) and payload.get("error"):
+        return f"出错：{str(payload['error'])[:60]}"
+    if tool_name == "search_regulation":
+        items = payload.get("items") if isinstance(payload, dict) else None
+        count = len(items) if isinstance(items, list) else 0
+        return f"命中 {count} 条" if count else "未命中"
+    if tool_name == "get_clause":
+        if isinstance(payload, dict) and payload.get("clause_id"):
+            return f"找到条文 {payload['clause_id']}"
+        return "未找到条文"
+    if tool_name.startswith("calc_"):
+        return "计算完成"
+    return "已返回"
+
+
+def _allowed_from_payload(payload: Any) -> List[str]:
+    """从 search_regulation 的返回里取本次召回过的 clause_id 列表（引用白名单）。"""
+    items = payload.get("items") if isinstance(payload, dict) else None
+    result: List[str] = []
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict) and item.get("clause_id"):
+                result.append(str(item["clause_id"]).upper())
+    return result
+
+
+def _knowledge_unavailable_text(error: Any) -> str:
+    return (
+        f"知识库暂时不可用：{error}。"
+        "请检查 data/ 目录下的条文数据文件是否完整。"
+    )
+
+
+def _out_of_scope_reason(text: str) -> Optional[str]:
+    """规则层越界识别：已废止法规 / 裁决结果预测 / 未生效修订传闻。"""
+    if _REPEALED_RE.search(text):
+        return REPEALED_LAW_TEXT
+    if _OUTCOME_RE.search(text):
+        return OUTCOME_PREDICTION_TEXT
+    year_match = _YEAR_REVISION_RE.search(text)
+    if year_match and int(year_match.group("year")) > date.today().year:
+        return UNENACTED_LAW_TEXT
+    if _FUTURE_REVISION_RE.search(text):
+        return UNENACTED_LAW_TEXT
+    return None
+
+
+def _finalize_answer(answer: str, allowed_ids: List[str]) -> Tuple[str, bool]:
+    """生成后校验：引用白名单外的 clause_id 一律拦截降级。返回 (文本, 是否拒答)。"""
+    check = verify_citation(answer, allowed_ids)
+    if not check["valid"]:
+        logger.warning("引用校验未通过，unknown_ids=%s", check["unknown_ids"])
+        return CITATION_FALLBACK_TEXT, True
+    return answer, False
+
+
+def _field(obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _parse_ms_messages(messages: Any) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """从 ms-agent 返回的消息里提取工具轨迹与检索到的 clause_id（不调模型）。"""
+    steps: List[Dict[str, Any]] = []
+    extra_ids: List[str] = []
+    pending: Dict[str, Dict[str, Any]] = {}
+    try:
+        items = list(messages or [])
+    except TypeError:
+        return steps, extra_ids
+
+    for message in items:
+        role = _field(message, "role")
+        tool_calls = _field(message, "tool_calls") or []
+        if role == "assistant" and tool_calls:
+            for call in tool_calls:
+                raw_name = _field(call, "tool_name") or _field(call, "name") or ""
+                name = str(raw_name).split("---")[-1]
+                raw_args = _field(call, "arguments")
+                if raw_args is None:
+                    fn = _field(call, "function")
+                    raw_args = _field(fn, "arguments") if fn is not None else None
+                if isinstance(raw_args, str):
+                    try:
+                        args = json.loads(raw_args)
+                    except json.JSONDecodeError:
+                        args = {}
+                elif isinstance(raw_args, dict):
+                    args = raw_args
+                else:
+                    args = {}
+                step = {"tool": name, "args": args, "summary": "已调用",
+                        "source": "ms_agent"}
+                steps.append(step)
+                call_id = _field(call, "id") or _field(call, "tool_call_id")
+                if call_id:
+                    pending[str(call_id)] = step
+        elif role == "tool":
+            content = _field(message, "content")
+            call_id = _field(message, "tool_call_id") or _field(message, "id")
+            step = pending.get(str(call_id)) if call_id is not None else None
+            if step is None:
+                step = next((s for s in steps if s["summary"] == "已调用"), None)
+            if step is not None:
+                step["summary"] = _summarize_tool_result(step["tool"], content)
+            payload = _parse_payload(content)
+            if step is None or step["tool"] == "search_regulation":
+                if isinstance(payload, dict) and isinstance(payload.get("items"), list):
+                    extra_ids.extend(_allowed_from_payload(payload))
+    return steps, extra_ids
+
+
 def _run_coroutine(coro: Any) -> Any:
     """在同步接口里跑 async：无事件循环直接 asyncio.run；已有循环时放线程里跑。"""
     try:
@@ -229,18 +418,23 @@ def _visible_tools(registry: ToolRegistry) -> List[Any]:
     return [tool for tool in registry.all() if tool.name in allowed]
 
 
-def search_gate(registry: ToolRegistry, message: str) -> Optional[str]:
-    """规则层检索门：先检索，召回为空（或知识库不可用）就直接返回固定文案，不进模型。
+def _gate_check(registry: ToolRegistry, message: str) -> Tuple[
+    Optional[str], Optional[Dict[str, Any]], Optional[Dict[str, Any]]
+]:
+    """规则层检索门（P5.3）：返回 ``(拦截文案, 检索结果, 轨迹条目)``。
 
-    返回 ``None`` 表示放行；返回字符串表示直接作为回答展示。
-    - 没有 ``search_regulation`` 工具的 registry 放行（不把通用 agent 绑死到业务）；
-    - 空输入直接提示，不浪费一次模型调用。
+    - 空白输入 / 越界意图 → 直接拒答，不检索也不进模型；
+    - 检索为空 / 知识库报错 → 直接拒答，不调模型；
+    - 放行时返回 ``(None, payload, trace)``，payload 用于提取引用白名单。
     """
     text = (message or "").strip()
     if not text:
-        return "请输入具体问题，例如：试用期最长可以多久？"
+        return EMPTY_INPUT_TEXT, None, None
+    out_of_scope = _out_of_scope_reason(text)
+    if out_of_scope is not None:
+        return out_of_scope, None, None
     if registry is None or "search_regulation" not in registry:
-        return None
+        return None, None, None
 
     try:
         top_k = int(_env("TOP_K", "3"))
@@ -248,20 +442,26 @@ def search_gate(registry: ToolRegistry, message: str) -> Optional[str]:
         top_k = 3
 
     raw = registry.call("search_regulation", {"query": text, "top_k": top_k})
-    if isinstance(raw, str):
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError:
-            return None
-    else:
-        payload = raw
+    payload = _parse_payload(raw)
     if not isinstance(payload, dict):
-        return None
+        return None, None, None
+    trace = {
+        "tool": "search_regulation",
+        "args": {"query": text, "top_k": top_k},
+        "summary": _summarize_tool_result("search_regulation", payload),
+        "source": "rule_gate",
+    }
     if payload.get("error"):
-        return f"知识库暂时不可用：{payload['error']}"
+        return _knowledge_unavailable_text(payload["error"]), payload, trace
     if not payload.get("items"):
-        return REFUSAL_TEXT
-    return None
+        return REFUSAL_TEXT, payload, trace
+    return None, payload, trace
+
+
+def search_gate(registry: ToolRegistry, message: str) -> Optional[str]:
+    """规则层检索门：返回 ``None`` 放行；返回字符串表示直接作为回答展示。"""
+    blocked, _, _ = _gate_check(registry, message)
+    return blocked
 
 
 class AgentError(RuntimeError):
@@ -269,7 +469,7 @@ class AgentError(RuntimeError):
 
 
 class BaseAgent(ABC):
-    """智能体统一接口。上层业务只依赖这四个方法。"""
+    """智能体统一接口。上层业务只依赖这三个方法。"""
 
     name: str = "base"
 
@@ -301,6 +501,9 @@ class OpenAICompatAgent(BaseAgent):
         self.config = _hydrate_config(config or AgentConfig())
         self.registry = registry or build_default_registry()
         self._client = None
+        # P5：给界面展示的工具轨迹 / 本次是否拒答（app.py 只读这两个字段）
+        self.last_trace: List[Dict[str, Any]] = []
+        self.last_refused = False
 
     def _get_client(self):
         if self._client is None:
@@ -335,18 +538,27 @@ class OpenAICompatAgent(BaseAgent):
         ]
 
     def _create_completion(self, client: Any, **kwargs: Any):
-        """统一发请求并把超时翻译成人话。"""
+        """统一发请求并把超时 / Key 无效翻译成人话。"""
         try:
             return client.chat.completions.create(**kwargs)
-        except Exception as exc:  # noqa: BLE001 - 只翻译超时，其余原样抛
+        except Exception as exc:  # noqa: BLE001 - 只翻译超时与鉴权，其余原样抛
             if _is_timeout_error(exc):
                 raise AgentError(_timeout_message(self.config.timeout)) from exc
+            if _is_auth_error(exc):
+                raise AgentError(_auth_message()) from exc
             raise
 
     def ask_with_tools(self, message: str) -> str:
-        blocked = search_gate(self.registry, message)
+        self.last_trace = []
+        self.last_refused = False
+        blocked, payload, gate_trace = _gate_check(self.registry, message)
+        if gate_trace is not None:
+            self.last_trace.append(gate_trace)
         if blocked is not None:
+            self.last_refused = True
             return blocked
+
+        allowed_ids = _allowed_from_payload(payload)
         client = self._get_client()
         tools = self._tool_schemas()
         messages: List[Dict[str, Any]] = [
@@ -365,7 +577,9 @@ class OpenAICompatAgent(BaseAgent):
             choice = rsp.choices[0].message
             calls = getattr(choice, "tool_calls", None)
             if not calls:
-                return choice.content or ""
+                answer, refused = _finalize_answer(choice.content or "", allowed_ids)
+                self.last_refused = refused
+                return answer
 
             messages.append({
                 "role": "assistant",
@@ -385,11 +599,35 @@ class OpenAICompatAgent(BaseAgent):
 
             for call in calls:
                 name = call.function.name
-                try:
-                    args = json.loads(call.function.arguments or "{}")
-                except json.JSONDecodeError:
+                raw_args = call.function.arguments
+                if isinstance(raw_args, str):
+                    try:
+                        args = json.loads(raw_args or "{}")
+                    except json.JSONDecodeError:
+                        args = {}
+                elif isinstance(raw_args, dict):
+                    args = raw_args
+                else:
                     args = {}
                 result = self.registry.call(name, args)
+                self.last_trace.append({
+                    "tool": name,
+                    "args": args,
+                    "summary": _summarize_tool_result(name, result),
+                    "source": "model",
+                })
+                if name == "search_regulation":
+                    tool_payload = _parse_payload(result)
+                    if isinstance(tool_payload, dict):
+                        if tool_payload.get("error"):
+                            # P5：模型检索时知识库报错 → 统一兜底，不再让模型继续编
+                            self.last_refused = True
+                            return _knowledge_unavailable_text(tool_payload["error"])
+                        if not tool_payload.get("items"):
+                            # P5.3：工具返回空 items → 立即固定拒答，不进行下一轮模型调用
+                            self.last_refused = True
+                            return REFUSAL_TEXT
+                        allowed_ids.extend(_allowed_from_payload(tool_payload))
                 messages.append({
                     "role": "tool",
                     "tool_call_id": call.id,
@@ -400,6 +638,8 @@ class OpenAICompatAgent(BaseAgent):
         return "（已达到最大工具调用轮数，请提高 MAX_TOOL_ROUNDS 或缩小问题范围。）"
 
     def chat(self, message: str, history: Optional[List[Dict[str, str]]] = None) -> str:
+        self.last_trace = []
+        self.last_refused = False
         client = self._get_client()
         messages: List[Dict[str, Any]] = [
             {"role": "system", "content": self.config.system_prompt},
@@ -438,6 +678,9 @@ class MsAgentAgent(BaseAgent):
         self.registry = registry or build_default_registry()
         self.agent_config_path = agent_config_path or os.getenv("MS_AGENT_CONFIG", "")
         self._agent = None
+        self._last_messages: List[Any] = []
+        self.last_trace: List[Dict[str, Any]] = []
+        self.last_refused = False
 
     def _config_path(self) -> Path:
         raw = (self.agent_config_path or "").strip()
@@ -512,35 +755,65 @@ class MsAgentAgent(BaseAgent):
         return [tool.name for tool in _visible_tools(self.registry)]
 
     def _flatten(self, result: Any) -> str:
-        """把 MS-Agent 的 run() 返回值变成最终文本，并记录消息条数。"""
+        """把 MS-Agent 的 run() 返回值变成最终文本，并记录消息条数（供轨迹解析）。"""
         if result is None:
+            self._last_messages = []
             logger.info("ms_agent 返回 0 条消息")
             return ""
         if isinstance(result, str):
+            self._last_messages = []
             logger.info("ms_agent 返回 1 条消息")
             return result
         try:
             messages = list(result)
         except TypeError:
+            self._last_messages = []
             logger.info("ms_agent 返回 1 条消息")
             return str(result)
+        self._last_messages = messages
         logger.info("ms_agent 返回 %d 条消息", len(messages))
         return _last_assistant_content(messages)
 
     def ask_with_tools(self, message: str) -> str:
-        blocked = search_gate(self.registry, message)
+        self.last_trace = []
+        self.last_refused = False
+        blocked, payload, gate_trace = _gate_check(self.registry, message)
+        if gate_trace is not None:
+            self.last_trace.append(gate_trace)
         if blocked is not None:
+            self.last_refused = True
             return blocked
+
+        allowed_ids = _allowed_from_payload(payload)
         try:
             agent = self._get_agent()
             result = _run_coroutine(agent.run(message))
         except AgentError:
             raise
-        except Exception as exc:  # noqa: BLE001 - 只翻译超时，其余原样抛
+        except Exception as exc:  # noqa: BLE001 - 只翻译超时与鉴权，其余原样抛
             if _is_timeout_error(exc):
                 raise AgentError(_timeout_message(self.config.timeout)) from exc
+            if _is_auth_error(exc):
+                raise AgentError(_auth_message()) from exc
             raise
-        return self._flatten(result)
+
+        answer = self._flatten(result)
+        steps, extra_ids = _parse_ms_messages(self._last_messages)
+        self.last_trace.extend(steps)
+        # 框架内部的工具循环无法中途打断，这里对「模型检索未命中 / 报错」做确定性封口
+        for step in steps:
+            if step["tool"] != "search_regulation":
+                continue
+            if step["summary"] == "未命中":
+                self.last_refused = True
+                return REFUSAL_TEXT
+            if step["summary"].startswith("出错："):
+                self.last_refused = True
+                return _knowledge_unavailable_text(step["summary"][len("出错："):])
+        allowed_ids.extend(extra_ids)
+        answer, refused = _finalize_answer(answer, allowed_ids)
+        self.last_refused = refused
+        return answer
 
     def chat(self, message: str, history: Optional[List[Dict[str, str]]] = None) -> str:
         return self.ask_with_tools(message)

@@ -25,7 +25,7 @@ from agents.core import (  # noqa: E402
     load_dotenv,
 )
 from tools import build_default_registry  # noqa: E402
-from ui.components import render_answer, render_refusal  # noqa: E402
+from ui.components import render_answer, render_refusal, render_trace  # noqa: E402
 
 st.set_page_config(page_title="劳动法条文问答助手", page_icon="⚖️", layout="wide")
 
@@ -85,7 +85,11 @@ with st.expander("可用工具", expanded=False):
 # ---- 对话区 ----
 for msg in messages:
     with st.chat_message(msg["role"]):
-        st.markdown(msg["content"])
+        if msg.get("refused"):
+            render_refusal(msg["content"])
+        else:
+            st.markdown(msg["content"])
+        render_trace(msg.get("trace"))
 
 if prompt := st.chat_input("输入你的问题，例如：试用期最长可以多久？"):
     messages.append({"role": "user", "content": prompt})
@@ -93,19 +97,38 @@ if prompt := st.chat_input("输入你的问题，例如：试用期最长可以�
         st.markdown(prompt)
 
     with st.chat_message("assistant"):
+        answer = None
+        refused = False
+        trace = []
         if agent is None:
-            render_refusal(
+            answer = (
                 st.session_state.get("agent_error")
                 or "智能体未初始化，请检查 .env 里的 DASHSCOPE_API_KEY 与依赖安装。"
             )
+            refused = True
+            render_refusal(answer)
         else:
             try:
                 with st.spinner("思考中…"):
                     answer = agent.ask_with_tools(prompt)
             except AgentError as exc:
-                render_refusal(str(exc))
+                answer = str(exc)
+                refused = True
+                render_refusal(answer)
             except Exception as exc:  # noqa: BLE001
                 st.error(f"意外错误：{exc}")
             else:
-                render_answer(answer)
-                messages.append({"role": "assistant", "content": answer})
+                trace = list(getattr(agent, "last_trace", []) or [])
+                refused = bool(getattr(agent, "last_refused", False))
+                if refused:
+                    render_refusal(answer)
+                else:
+                    render_answer(answer)
+                render_trace(trace)
+        if answer is not None:
+            messages.append({
+                "role": "assistant",
+                "content": answer,
+                "refused": refused,
+                "trace": trace,
+            })

@@ -66,6 +66,13 @@ def test_prompt_has_no_placeholder_and_requires_search_before_calc() -> None:
     assert "search_regulation" in calc_task, "计算任务必须要求先调 search_regulation 取依据"
 
 
+def test_prompt_lists_four_hard_constraint_headings() -> None:
+    """P5.5 四层硬约束：只依据检索结果 / 必须带出处 / 不参与算术 / 无依据说不知道。"""
+    text = core.DEFAULT_PROMPT_FILE.read_text(encoding="utf-8")
+    for phrase in ("只依据检索结果", "必须标注出处", "不参与算术", "无依据就说不知道"):
+        assert phrase in text, f"提示词缺少硬约束：{phrase}"
+
+
 def test_prompt_forbids_assuming_missing_calc_params() -> None:
     """P4 联调暴露：模型把示例里的 36 个月当成默认参数去调 calc_*。"""
     text = core.DEFAULT_PROMPT_FILE.read_text(encoding="utf-8")

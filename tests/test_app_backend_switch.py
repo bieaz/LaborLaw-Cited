@@ -81,3 +81,51 @@ def test_app_chat_flow_stores_answer_for_current_backend(monkeypatch: pytest.Mon
     assert [m["role"] for m in store["openai_compat"]] == ["user", "assistant"]
     assert store["openai_compat"][1]["content"] == "fake[openai_compat]:试用期最长可以多久？"
     assert store["ms_agent"] == []
+
+
+def test_app_rule_refusal_renders_card_and_trace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """真规则门（不联网）：问编造条款 →拒答卡片 + 工具轨迹（命中 0 次），不调模型。"""
+    from agents.core import OpenAICompatAgent
+
+    class _NoModel:
+        def __getattr__(self, name):
+            raise AssertionError("规则拒答不应访问模型客户端")
+
+    at = AppTest.from_file(str(APP), default_timeout=30).run()
+    assert not at.exception
+    # 把已有 agent 的客户端换成一个「一碰就炸」的哨兵；gate 会先拦住
+    at.session_state["agent"]._client = _NoModel()
+
+    at.chat_input[0].set_value("劳动法第999条规定了什么？").run()
+    assert not at.exception
+
+    msgs = at.session_state["messages_by_backend"]["openai_compat"]
+    assert msgs[-1]["role"] == "assistant"
+    assert msgs[-1]["refused"] is True
+    assert msgs[-1]["trace"], "拒答前也应有规则门检索轨迹"
+    assert msgs[-1]["trace"][0]["summary"] == "未命中"
+
+    values = "\n".join(m.value for m in at.markdown)
+    assert "暂不回答" in values
+    assert "换个更具体" in values
+    labels = [e.label for e in at.expander]
+    assert any("工具调用轨迹" in label for label in labels)
+
+
+def test_app_agent_error_renders_refusal_card(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agents.core import AgentError, OpenAICompatAgent
+
+    def boom(self, message):
+        raise AgentError("模型接口调用超时（超过 5 秒）。请检查网络后重试。")
+
+    monkeypatch.setattr(OpenAICompatAgent, "ask_with_tools", boom)
+    at = AppTest.from_file(str(APP), default_timeout=30).run()
+    assert not at.exception
+
+    at.chat_input[0].set_value("试用期最长可以多久？").run()
+    assert not at.exception
+    msgs = at.session_state["messages_by_backend"]["openai_compat"]
+    assert msgs[-1]["refused"] is True
+    values = "\n".join(m.value for m in at.markdown)
+    assert "暂不回答" in values
+    assert "超时" in values

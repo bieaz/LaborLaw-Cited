@@ -81,6 +81,22 @@ def test_blocked_question_never_touches_model() -> None:
     assert agent.ask_with_tools("劳动法第999条规定了什么？") == REFUSAL_TEXT
 
 
+def test_ms_agent_blocked_question_never_builds_framework(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agents.core import MsAgentAgent
+
+    registry = _registry_returning({"items": []})
+    agent = MsAgentAgent(config=AgentConfig(api_key="fake"), registry=registry)
+    monkeypatch.setattr(
+        agent, "_get_agent", lambda: pytest.fail("规则拒答不应构造 ms_agent")
+    )
+
+    assert agent.ask_with_tools("劳动法第999条规定了什么？") == REFUSAL_TEXT
+    assert agent.last_refused is True
+    assert agent.last_trace and agent.last_trace[0]["summary"] == "未命中"
+
+
 def test_gate_with_real_retriever() -> None:
     registry = build_default_registry()
 
