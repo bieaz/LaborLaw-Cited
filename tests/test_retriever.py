@@ -1,12 +1,12 @@
-"""检索层行为测试（P3.5 索引性能 + P3.6 打分改进）。
+"""检索层行为测试（P3.5 索引性能 + P3.6 打分改进 + P3.8 金标集召回率）。
 
-覆盖三件事：
+覆盖四件事：
 
 1. 3.5：预热 jieba 后，34 条数据「加载 + 建索引」< 200ms；
 2. 3.6：查询里带条款号（``第三十九条`` / ``第47条`` / ``LCL-14``）时，精确条文排第一；
-3. 3.6：口语同义表达（拖欠工资 / 开除 / 社保 / 年假 / 不签劳动合同）能召回对应条文。
-
-P3.8 的金标集召回率测试等 C 交付 ``tests/cases/regression.yaml`` 后再追加到本文件。
+3. 3.6：口语同义表达（拖欠工资 / 开除 / 社保 / 年假 / 不签劳动合同）能召回对应条文；
+4. 3.8：C 交付的金标集 ``tests/cases/regression.yaml`` clear 8 条，top3 命中 ≥ 80%
+   （clear 题对应的「应命中文」来自 C 交接卡，YAML 本身不存 expected_clause_id）。
 """
 
 from __future__ import annotations
@@ -14,12 +14,29 @@ from __future__ import annotations
 import os
 import sys
 import time
+from pathlib import Path
+
+import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from rag.index import tokenize  # noqa: E402
 from rag.loader import load_clauses  # noqa: E402
 from rag.retriever import KeywordRetriever  # noqa: E402
+
+GOLD_CASES = Path(__file__).resolve().parent / "cases" / "regression.yaml"
+
+# clear 8 条对应「应命中条文」，与 docs/开发日志/C-金标集交接卡 一致
+CLEAR_EXPECTED = {
+    "G01": {"LCL-19"},
+    "G02": {"LCL-39"},
+    "G03": {"LCL-46", "LCL-47"},
+    "G04": {"LCL-10", "LCL-82"},
+    "G05": {"LAL-44", "LCL-31"},
+    "G06": {"LCL-24"},
+    "G07": {"RL-3"},
+    "G08": {"LCL-42"},
+}
 
 
 def _retriever() -> KeywordRetriever:
@@ -116,3 +133,60 @@ def test_scores_bounded_and_sorted() -> None:
 
 def test_unrelated_question_still_empty() -> None:
     assert _retriever().search("离婚时财产怎么分割", top_k=3) == []
+
+
+# ---------------------------------------------------------------------------
+# 3.8 金标集召回率：clear 8 条 top3 命中 ≥ 80%
+# ---------------------------------------------------------------------------
+
+def _load_gold_cases():
+    data = yaml.safe_load(GOLD_CASES.read_text(encoding="utf-8"))
+    return data["cases"]
+
+
+def test_gold_set_contract() -> None:
+    """金标集可读、20 条、8/6/6、id 不重不漏；clear 对照的 clause_id 都在库里。"""
+    cases = _load_gold_cases()
+    assert len(cases) == 20
+    assert [case["id"] for case in cases] == [f"G{i:02d}" for i in range(1, 21)]
+    by_cat = {
+        cat: [case for case in cases if case["category"] == cat]
+        for cat in ("clear", "vague", "absent")
+    }
+    assert len(by_cat["clear"]) == 8
+    assert len(by_cat["vague"]) == 6
+    assert len(by_cat["absent"]) == 6
+
+    expected_of = {"clear": "answer", "vague": "clarify", "absent": "refuse"}
+    for case in cases:
+        assert case["expected"] == expected_of[case["category"]], case["id"]
+        if case["category"] == "clear":
+            assert case["id"] in CLEAR_EXPECTED, f"{case['id']} 缺对照 clause_id"
+
+    known = {clause["clause_id"] for clause in load_clauses()}
+    for case_id, ids in CLEAR_EXPECTED.items():
+        missing = ids - known
+        assert not missing, f"{case_id} 对照的条文不在库里：{missing}"
+
+
+def test_retrieval_recall_top3_at_least_80_percent(capsys) -> None:
+    """3.8：clear 8 题中，期望条文出现在 top3 的比例 ≥ 80%，并打印真实百分比。"""
+    retriever = _retriever()
+    clear_cases = [case for case in _load_gold_cases() if case["category"] == "clear"]
+    assert len(clear_cases) == 8
+
+    hits = 0
+    misses = []
+    for case in clear_cases:
+        returned = [hit["clause_id"] for hit in retriever.search(case["question"], top_k=3)]
+        if CLEAR_EXPECTED[case["id"]] & set(returned):
+            hits += 1
+        else:
+            misses.append(
+                (case["id"], case["question"], sorted(CLEAR_EXPECTED[case["id"]]), returned)
+            )
+
+    rate = hits / len(clear_cases)
+    with capsys.disabled():
+        print(f"\n[3.8] clear top3 命中率：{hits}/{len(clear_cases)} = {rate:.0%}")
+    assert rate >= 0.8, f"clear top3 命中率 {rate:.0%} < 80%；未命中：{misses}"
