@@ -47,7 +47,7 @@ def test_regulation_tools_registered_with_schema(registry) -> None:
     assert set(search["properties"]) == {"query", "top_k"}
     assert search["properties"]["query"]["type"] == "string"
     assert search["properties"]["top_k"]["type"] == "integer"
-    assert search["required"] == ["query", "top_k"]
+    assert search["required"] == ["query"]  # top_k 有默认值，不是必填
 
     get = registry.get("get_clause").parameters
     assert set(get["properties"]) == {"clause_id"}

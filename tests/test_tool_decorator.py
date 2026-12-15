@@ -8,7 +8,8 @@ P3 联调时才暴露。所以先把「注册进去长什么样」钉死。
 
 1. 函数**唯一参数**必须是 ``args: dict``——统一调用口，不做类型反射；
 2. schema 的 ``properties`` 由 docstring 的「参数：」段生成
-   （``名字（类型）`` 逗号分隔），``required`` = 列出的全部参数；
+   （``名字（类型）`` 逗号分隔）；``required`` = 没有「可选 / 可不传 / 默认」
+   标记的参数——否则模型会把可选参数也当成必填，自己编一个值塞进来；
 3. docstring 缺失、或签名不合约定 → 构造时抛 ``TypeError``，
    不允许「先注册一个描述为空的工具」这种静默降级。
 
@@ -78,6 +79,23 @@ def test_multiple_params_keep_order_and_types(registry: ToolRegistry) -> None:
     assert schema["properties"]["years"]["type"] == "integer"
     assert schema["properties"]["capped"]["type"] == "boolean"
     assert schema["required"] == ["monthly_wage", "years", "capped"]
+
+
+def test_optional_param_is_not_required(registry: ToolRegistry) -> None:
+    """描述里带「可选 / 可不传 / 默认」的参数不进 required，但仍留在 properties。"""
+
+    def calc_severance(args):
+        """计算经济补偿金。当用户给出工资与工作年限时调用。
+
+        参数：monthly_wage（数字），离职前 12 个月平均工资，years（数字），工作年限，local_3x_avg（数字），当地三倍平均工资，可不传
+        """
+        return {}
+
+    tool(registry)(calc_severance)
+
+    schema = registry.get("calc_severance").parameters
+    assert set(schema["properties"]) == {"monthly_wage", "years", "local_3x_avg"}
+    assert schema["required"] == ["monthly_wage", "years"]
 
 
 def test_name_and_description_can_be_overridden(registry: ToolRegistry) -> None:

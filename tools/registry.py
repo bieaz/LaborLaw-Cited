@@ -16,7 +16,11 @@ docstring 约定（五个字说清：**描述取首行，参数取「参数：�
     {"type": "object",
      "properties": {"query": {"type": "string", "description": "检索关键词"},
                     "top_k": {"type": "integer", "description": "返回条数，默认 3"}},
-     "required": ["query", "top_k"]}
+     "required": ["query"]}
+
+参数描述里写明「可选 / 可不传 / 选填 / 默认」= 该参数不进 ``required``。
+不写这些标记的参数默认必填——没有标记的可选参数会被模型当成必填，
+它就会自己编一个值塞进来（P3 联调时 ``local_3x_avg`` 被编成 24000 即此因）。
 
 为什么不做类型反射：``get_type_hints`` 对 ``args: dict`` 拿不到内部字段，
 真要支持就得给每个工具加 ``TypedDict`` 或 pydantic 模型——多 60 行代码，
@@ -147,6 +151,9 @@ _TYPE_ALIASES = {
 
 _DESC_TRIM = " \t\r\n，,、；;。."
 
+# 参数描述里出现任一标记 → 该参数可缺省（不进 required）
+_OPTIONAL_MARKERS = ("可选", "可不传", "选填", "默认", "optional")
+
 
 def _first_line(func: Callable[..., Any]) -> str:
     doc = inspect.cleandoc(func.__doc__ or "")
@@ -156,6 +163,12 @@ def _first_line(func: Callable[..., Any]) -> str:
 def _normalize_desc(raw: str) -> str:
     text = re.sub(r"\s+", " ", raw).strip(_DESC_TRIM)
     return text.rstrip(_DESC_TRIM)
+
+
+def _is_optional(description: str) -> bool:
+    """docstring 里怎么标可选：描述中出现「可选 / 可不传 / 选填 / 默认」等词。"""
+    lowered = description.lower()
+    return any(marker in lowered for marker in _OPTIONAL_MARKERS)
 
 
 def _check_signature(func: Callable[..., Any]) -> None:
@@ -221,12 +234,19 @@ def tool(registry: ToolRegistry, name: Optional[str] = None,
             \"\"\"按编号取条文全文。
 
             参数：clause_id（字符串），如 "LCL-19"
+
+        可选参数在描述里写「可选 / 可不传 / 默认」；没写的一律进 ``required``。
             \"\"\"
     """
 
     def _wrap(func: Callable[..., Any]) -> Callable[..., Any]:
         _check_signature(func)
         properties = _schema_from_docstring(func)
+        required = [
+            name
+            for name, spec in properties.items()
+            if not _is_optional(spec.get("description", ""))
+        ]
         registry.register(
             func,
             name=name or func.__name__,
@@ -234,7 +254,7 @@ def tool(registry: ToolRegistry, name: Optional[str] = None,
             parameters={
                 "type": "object",
                 "properties": properties,
-                "required": list(properties),
+                "required": required,
             },
         )
         return func

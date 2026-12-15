@@ -56,21 +56,29 @@ def test_compute_tools_registered_with_schema(registry) -> None:
 
     assert set(registry.get("calc_probation_limit").parameters["properties"]) == {"contract_months"}
 
-    sev = registry.get("calc_severance").parameters["properties"]
+    sev_schema = registry.get("calc_severance").parameters
+    sev = sev_schema["properties"]
     assert set(sev) == {"monthly_wage", "years", "local_3x_avg"}
     assert sev["monthly_wage"]["type"] == "number"
     assert sev["years"]["type"] == "number"
     assert sev["local_3x_avg"]["type"] == "number"
+    # local_3x_avg 可不传，不能被 required 逼着模型编一个当地社平工资
+    assert sev_schema["required"] == ["monthly_wage", "years"]
 
-    ot = registry.get("calc_overtime_pay").parameters["properties"]
+    ot_schema = registry.get("calc_overtime_pay").parameters
+    ot = ot_schema["properties"]
     assert set(ot) == {"monthly_wage", "workday_h", "restday_h", "holiday_h"}
     assert all(v["type"] == "number" for v in ot.values())
+    # 三档加班时长均可缺省（按 0 小时计），只有月工资必填
+    assert ot_schema["required"] == ["monthly_wage"]
 
-    dl = registry.get("calc_deadline").parameters["properties"]
+    dl_schema = registry.get("calc_deadline").parameters
+    dl = dl_schema["properties"]
     assert set(dl) == {"start_date", "days", "workday_only"}
     assert dl["start_date"]["type"] == "string"
     assert dl["days"]["type"] == "integer"
     assert dl["workday_only"]["type"] == "boolean"
+    assert dl_schema["required"] == ["start_date", "days"]
 
 
 # ---------------------------------------------------------------------------

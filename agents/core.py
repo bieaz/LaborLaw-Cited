@@ -33,6 +33,15 @@ except ImportError:  # pragma: no cover - 仅在非常规导入路径下触发
 
 DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
+# .env 路径（可被测试 monkeypatch）；load_dotenv 必须早于 AgentConfig 取值
+DEFAULT_ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
+
+# 规则层检索门的固定拒答文案（P3 出口要求：检索为空不进模型）
+REFUSAL_TEXT = (
+    "未找到相关条文：当前知识库中没有可以依据的规定，我不能凭常识或推测回答。"
+    "可以换个说法再问一次，或咨询当地劳动保障部门。"
+)
+
 # 提示词外置（P2.11）：业务语气与硬约束写在 markdown 里，改提示词不用改 Python
 PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
 DEFAULT_PROMPT_FILE = PROMPT_DIR / "system_v1.md"
@@ -62,12 +71,15 @@ def load_system_prompt() -> str:
 
 
 
-def load_dotenv() -> None:
-    """极简 .env 加载（避免强依赖 python-dotenv）。"""
-    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
-    if not os.path.exists(path):
+def load_dotenv(path: Optional[str] = None) -> None:
+    """极简 .env 加载（避免强依赖 python-dotenv）。
+
+    已在环境里的**非空**变量优先（P7 现场用环境变量覆盖）；空字符串会被 .env 补上。
+    """
+    env_path = Path(path) if path else DEFAULT_ENV_FILE
+    if not env_path.exists():
         return
-    with open(path, encoding="utf-8") as fh:
+    with open(env_path, encoding="utf-8") as fh:
         for raw in fh:
             line = raw.strip()
             if not line or line.startswith("#") or "=" not in line:
@@ -75,28 +87,86 @@ def load_dotenv() -> None:
             key, _, value = line.partition("=")
             key = key.strip()
             value = value.strip().strip('"').strip("'")
-            os.environ.setdefault(key, value)
+            if not os.environ.get(key):
+                os.environ[key] = value
+
+
+def _env(name: str, default: str = "") -> str:
+    """读环境变量；没读到（或为空）时先补加载 .env 再读。
+
+    这样无论 AgentConfig 在什么时机构造，都不会因为「load_dotenv 还没跑」
+    拿到空 Key——P3 联调时 app.py 先构造 AgentConfig 导致首问必报缺 Key 的根因。
+    """
+    value = os.getenv(name)
+    if not value:
+        load_dotenv()
+        value = os.getenv(name)
+    return value or default
+
+
+def _hydrate_config(config: "AgentConfig") -> "AgentConfig":
+    """外部传入的 config 若缺 Key / base_url，就从环境补全（不覆盖非空值）。"""
+    if not config.api_key:
+        config.api_key = _env("DASHSCOPE_API_KEY", "")
+    if not config.base_url:
+        config.base_url = DEFAULT_BASE_URL
+    return config
 
 
 @dataclass
 class AgentConfig:
-    """智能体配置。全部来自环境变量，不硬编码密钥。"""
+    """智能体配置。全部来自环境变量（含 .env），不硬编码密钥。"""
 
-    model: str = field(default_factory=lambda: os.getenv("MODEL_NAME", "qwen-max"))
-    api_key: str = field(default_factory=lambda: os.getenv("DASHSCOPE_API_KEY", ""))
+    model: str = field(default_factory=lambda: _env("MODEL_NAME", "qwen-max"))
+    api_key: str = field(default_factory=lambda: _env("DASHSCOPE_API_KEY", ""))
     base_url: str = field(
-        default_factory=lambda: os.getenv("DASHSCOPE_BASE_URL", DEFAULT_BASE_URL)
+        default_factory=lambda: _env("DASHSCOPE_BASE_URL", DEFAULT_BASE_URL)
     )
     temperature: float = field(
-        default_factory=lambda: float(os.getenv("TEMPERATURE", "0.3"))
+        default_factory=lambda: float(_env("TEMPERATURE", "0.3"))
     )
     max_tool_rounds: int = field(
-        default_factory=lambda: int(os.getenv("MAX_TOOL_ROUNDS", "5"))
+        default_factory=lambda: int(_env("MAX_TOOL_ROUNDS", "5"))
     )
     system_prompt: str = field(default_factory=load_system_prompt)
 
     def missing_key(self) -> bool:
         return not self.api_key
+
+
+def search_gate(registry: ToolRegistry, message: str) -> Optional[str]:
+    """规则层检索门：先检索，召回为空（或知识库不可用）就直接返回固定文案，不进模型。
+
+    返回 ``None`` 表示放行；返回字符串表示直接作为回答展示。
+    - 没有 ``search_regulation`` 工具的 registry 放行（不把通用 agent 绑死到业务）；
+    - 空输入直接提示，不浪费一次模型调用。
+    """
+    text = (message or "").strip()
+    if not text:
+        return "请输入具体问题，例如：试用期最长可以多久？"
+    if registry is None or "search_regulation" not in registry:
+        return None
+
+    try:
+        top_k = int(_env("TOP_K", "3"))
+    except ValueError:
+        top_k = 3
+
+    raw = registry.call("search_regulation", {"query": text, "top_k": top_k})
+    if isinstance(raw, str):
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+    else:
+        payload = raw
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("error"):
+        return f"知识库暂时不可用：{payload['error']}"
+    if not payload.get("items"):
+        return REFUSAL_TEXT
+    return None
 
 
 class AgentError(RuntimeError):
@@ -133,7 +203,7 @@ class OpenAICompatAgent(BaseAgent):
     def __init__(self, config: Optional[AgentConfig] = None,
                  registry: Optional[ToolRegistry] = None) -> None:
         load_dotenv()
-        self.config = config or AgentConfig()
+        self.config = _hydrate_config(config or AgentConfig())
         self.registry = registry or build_default_registry()
         self._client = None
 
@@ -171,6 +241,9 @@ class OpenAICompatAgent(BaseAgent):
         ]
 
     def ask_with_tools(self, message: str) -> str:
+        blocked = search_gate(self.registry, message)
+        if blocked is not None:
+            return blocked
         client = self._get_client()
         tools = self._tool_schemas()
         messages: List[Dict[str, Any]] = [
@@ -256,7 +329,7 @@ class MsAgentAgent(BaseAgent):
                  registry: Optional[ToolRegistry] = None,
                  agent_config_path: Optional[str] = None) -> None:
         load_dotenv()
-        self.config = config or AgentConfig()
+        self.config = _hydrate_config(config or AgentConfig())
         self.registry = registry or build_default_registry()
         self.agent_config_path = agent_config_path or os.getenv("MS_AGENT_CONFIG", "")
         self._agent = None
@@ -298,6 +371,9 @@ class MsAgentAgent(BaseAgent):
         return "\n".join(chunks) if chunks else str(result)
 
     def ask_with_tools(self, message: str) -> str:
+        blocked = search_gate(self.registry, message)
+        if blocked is not None:
+            return blocked
         agent = self._get_agent()
         try:
             import asyncio

@@ -57,6 +57,15 @@ def test_env_var_overrides_file(monkeypatch: pytest.MonkeyPatch) -> None:
     assert AgentConfig().system_prompt == "临时口吻：只回答是或否。"
 
 
+def test_prompt_has_no_placeholder_and_requires_search_before_calc() -> None:
+    """联调暴露的两个提示词问题：出处写成 <source_url> 被原样输出；计算类不先检索。"""
+    text = core.DEFAULT_PROMPT_FILE.read_text(encoding="utf-8")
+    assert "<source_url>" not in text
+
+    calc_task = text[text.index("计算金额与日期"):text.index("引用条文原文")]
+    assert "search_regulation" in calc_task, "计算任务必须要求先调 search_regulation 取依据"
+
+
 def test_missing_file_falls_back(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.delenv("SYSTEM_PROMPT", raising=False)
     monkeypatch.setattr(core, "DEFAULT_PROMPT_FILE", tmp_path / "not_exists.md")

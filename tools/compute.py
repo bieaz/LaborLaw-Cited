@@ -213,7 +213,7 @@ def calc_severance(args: Dict[str, Any]) -> Dict[str, Any]:
 def calc_overtime_pay(args: Dict[str, Any]) -> Dict[str, Any]:
     """按月工资和加班小时数计算加班费（元）。当用户问加班费怎么算、工作日/休息日/节假日加班各拿多少时调用。
 
-    参数：monthly_wage（数字），月工资（元）；workday_h（数字），工作日延长工作时间的工时（小时）；restday_h（数字），休息日加班工时（小时）；holiday_h（数字），法定节假日加班工时（小时）
+    参数：monthly_wage（数字），月工资（元）；workday_h（数字），工作日延长工作时间的工时（小时），可不传，默认 0；restday_h（数字），休息日加班工时（小时），可不传，默认 0；holiday_h（数字），法定节假日加班工时（小时），可不传，默认 0
     """
     try:
         wage = _positive(args.get("monthly_wage"), "monthly_wage")
