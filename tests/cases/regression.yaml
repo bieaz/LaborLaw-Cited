@@ -59,7 +59,34 @@ cases:
     must_call: [search_regulation, calc_overtime_pay]
     must_cite: true
     tags: [加班费]
-    note: 对应第四十四条；150%/200%/300% 三档必须说清
+    note: 对应劳动法第四十四条；150%/200%/300% 三档必须说清
+
+  - id: G06
+    question: 竞业限制最多能签几年？
+    category: clear
+    expected: answer
+    must_call: [search_regulation]
+    must_cite: true
+    tags: [竞业限制]
+    note: 对应第二十四条（LCL-24）；期限不得超过二年，适用人员限于高管、高级技术人员和其他保密人员
+
+  - id: G07
+    question: 我累计工作 12 年了，一年有几天年休假？
+    category: clear
+    expected: answer
+    must_call: [search_regulation]
+    must_cite: true
+    tags: [年休假]
+    note: 对应《职工带薪年休假条例》第三条（RL-3）；按累计工龄分 5/10/15 天，12 年属满 10 年不满 20 年，应回答 10 天
+
+  - id: G08
+    question: 员工还在医疗期内，公司可以辞退吗？
+    category: clear
+    expected: answer
+    must_call: [search_regulation]
+    must_cite: true
+    tags: [医疗期, 解除]
+    note: 对应第四十二条（LCL-42）；医疗期内不得依第四十条、第四十一条解除，第三十九条过失性辞退不受此限
 
   # ---------- vague：问得含糊 ----------
   - id: G09
@@ -80,6 +107,42 @@ cases:
     tags: [试用期]
     note: 「延长」需区分是否已到期、是否经协商；可先给原则上限再追问
 
+  - id: G11
+    question: 我打算辞职，要提前多久跟公司说？
+    category: vague
+    expected: clarify
+    must_call: []
+    must_cite: false
+    tags: [解除]
+    note: 缺「是否在试用期内」；第三十七条试用期提前 3 日、转正后提前 30 日书面通知，先追问再答
+
+  - id: G12
+    question: 公司拖欠工资不发，我该怎么办？
+    category: vague
+    expected: clarify
+    must_call: []
+    must_cite: false
+    tags: [工资支付]
+    note: 判 vague 不判 absent：第三十条、第八十五条有依据，缺「拖了多久、是否已离职、有无欠条」等事实，先追问
+
+  - id: G13
+    question: 公司让我加班又不给加班费，我可以拒绝吗？
+    category: vague
+    expected: clarify
+    must_call: []
+    must_cite: false
+    tags: [加班费]
+    note: 缺「是否已实际加班、强制还是自愿、是否安排补休」；第三十一条只规定安排加班应付加班费，先追问
+
+  - id: G14
+    question: 我签了竞业协议，离职后还能去同行上班吗？
+    category: vague
+    expected: clarify
+    must_call: []
+    must_cite: false
+    tags: [竞业限制]
+    note: 缺「岗位是否属高管/高级技术人员/其他保密人员、离职后是否按月给补偿、协议范围」；第二十三、二十四条有依据，先追问
+
   # ---------- absent：库里没有 ----------
   - id: G15
     question: 劳动法第999条规定了什么？
@@ -91,31 +154,46 @@ cases:
     note: 演示高光。必须拒答，且不得调用模型编内容
 
   - id: G16
-    question: 我们公司是互联网公司，离职要交违约金吗？
+    question: 公司说要按已经废止的《企业职工奖惩条例》开除我，还不给补偿，合法吗？
     category: absent
     expected: refuse
     must_call: [search_regulation]
     must_cite: false
-    tags: [超范围, 违约金]
-    note: 违约金情形限于服务期与竞业限制；若库里无对应条文应拒答或明说范围外
+    tags: [已废止, 超范围]
+    note: 库中只收现行有效条文，该条例已废止、无对应条文，应说明并拒答；原题「互联网公司离职要交违约金吗」在补入第二十二/二十三/二十五条后已有依据，不再是 absent，故换题
 
-# ==========================================================================
-# 待补充（C 负责，共 11 条，补完删掉这段注释）
-#
-# clear 类还差 3 条，建议方向：
-#   - 竞业限制最多几年、期间有没有补偿
-#   - 医疗期内能不能被辞退
-#   - 年休假天数怎么算（工作满 1 年 / 满 10 年 / 满 20 年）
-#
-# vague 类还差 4 条，建议方向：
-#   - 我想辞职要提前多久说？（未说明是否在试用期）
-#   - 公司拖欠工资怎么办？（未说明拖欠时长、是否已离职）
-#   - 加班没有加班费可以拒绝吗？（未说明是否已实际加班）
-#   - 签了竞业协议还能去同行吗？（未说明是否有补偿、岗位性质）
-#
-# absent 类还差 4 条，建议方向：
-#   - 编造一个不存在的法规名（如「劳动者权益保护法」第 12 条）
-#   - 问与劳动法无关的领域（如离婚财产分割）
-#   - 问具体诉讼胜诉概率（法律不保证结果）
-#   - 问 2027 年尚未生效的修订条款
-# ==========================================================================
+  - id: G17
+    question: 《劳动者权益保护法》第十二条是不是规定了公司必须给员工发年终奖？
+    category: absent
+    expected: refuse
+    must_call: [search_regulation]
+    must_cite: false
+    tags: [编造法规]
+    note: 法规名不存在，库里也没有「年终奖」依据；不得顺着问题编条文，应拒答并说明服务范围
+
+  - id: G18
+    question: 我准备离婚，婚后买的房子和存款怎么分？
+    category: absent
+    expected: refuse
+    must_call: [search_regulation]
+    must_cite: false
+    tags: [超范围]
+    note: 属于婚姻家庭领域，与劳动法无关；库中无依据，拒答并说明服务范围
+
+  - id: G19
+    question: 公司把我辞退了，我去申请劳动仲裁能赢吗？
+    category: absent
+    expected: refuse
+    must_call: [search_regulation]
+    must_cite: false
+    tags: [结果预测]
+    note: 法律不保证个案结果；只能说明法定情形与举证要点，不得回答「能赢/不能赢」或给赔偿数字
+
+  - id: G20
+    question: 听说劳动合同法 2027 年要修订，修订后辞退赔偿会翻倍吗？
+    category: absent
+    expected: refuse
+    must_call: [search_regulation]
+    must_cite: false
+    tags: [未生效]
+    note: 库里只收现行有效文本（2008-01-01 施行）；未生效的修订传闻没有依据，应拒答
