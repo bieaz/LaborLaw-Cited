@@ -66,6 +66,13 @@ def test_prompt_has_no_placeholder_and_requires_search_before_calc() -> None:
     assert "search_regulation" in calc_task, "计算任务必须要求先调 search_regulation 取依据"
 
 
+def test_prompt_forbids_assuming_missing_calc_params() -> None:
+    """P4 联调暴露：模型把示例里的 36 个月当成默认参数去调 calc_*。"""
+    text = core.DEFAULT_PROMPT_FILE.read_text(encoding="utf-8")
+    assert "不得自行假设" in text
+    assert "不是默认值" in text
+
+
 def test_missing_file_falls_back(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.delenv("SYSTEM_PROMPT", raising=False)
     monkeypatch.setattr(core, "DEFAULT_PROMPT_FILE", tmp_path / "not_exists.md")

@@ -1,0 +1,38 @@
+# MS-Agent（ModelScope-Agent 1.7.0）配置文件 —— P4 4.1
+#
+# 这里只放「框架需要的结构」：
+# - 密钥不落盘：dashscope_api_key 留空，由 agents/core.py 的 MsAgentAgent
+#   在构造时把 AgentConfig.api_key（来自 .env / 环境变量）注入；
+# - 提示词不重复抄：prompt.system 留空，构造时注入 agents/prompts/system_v1.md
+#   （支持 SYSTEM_PROMPT 环境变量覆盖）；
+# - plugins 路径相对本文件所在目录（agents/），写 ms_tools.py；运行期会被
+#   MsAgentAgent 固定成绝对路径，换工作目录也不会找错。
+# 手动等价验证：
+#   .venv/Scripts/python.exe -c "from ms_agent.config import Config; print(Config.from_task('agents/agent.yaml').llm.service)"
+
+llm:
+  service: dashscope
+  model: qwen-max
+  dashscope_api_key: ""
+  dashscope_base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+  timeout: 20
+  connect_timeout: 10
+
+generation_config:
+  # 运行期由 AgentConfig.temperature（.env 的 TEMPERATURE，默认 0.3）覆盖；这里保持同值免得误读
+  temperature: 0.3
+  stream: false
+
+prompt:
+  system: ""
+
+personalization:
+  enabled: false
+
+interactive: false
+
+max_chat_round: 5
+
+tools:
+  plugins:
+    - ms_tools.py

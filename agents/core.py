@@ -16,12 +16,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 # tools 是项目根目录下的顶层包；兼容「作为包导入」与「直接运行项目根目录」两种情况
 try:
@@ -32,6 +35,24 @@ except ImportError:  # pragma: no cover - 仅在非常规导入路径下触发
     from tools import ToolRegistry, build_default_registry
 
 DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+
+logger = logging.getLogger(__name__)
+
+# 项目根目录：MS-Agent 配置 / 插件路径都相对它解析，不依赖启动时的 cwd
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_MS_AGENT_CONFIG = Path(__file__).resolve().parent / "agent.yaml"
+MS_TOOLS_FILE = Path(__file__).resolve().parent / "ms_tools.py"
+
+# 模型可见工具：6 个业务工具。课程骨架的示例工具（calculator / text_statistics）
+# 不暴露给模型——否则模型可能绕过 calc_* 自己算，破坏「金额与日期由工具算」的约束。
+BUSINESS_TOOL_NAMES = (
+    "search_regulation",
+    "get_clause",
+    "calc_probation_limit",
+    "calc_severance",
+    "calc_overtime_pay",
+    "calc_deadline",
+)
 
 # .env 路径（可被测试 monkeypatch）；load_dotenv 必须早于 AgentConfig 取值
 DEFAULT_ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
@@ -128,10 +149,84 @@ class AgentConfig:
     max_tool_rounds: int = field(
         default_factory=lambda: int(_env("MAX_TOOL_ROUNDS", "5"))
     )
+    timeout: float = field(
+        default_factory=lambda: float(_env("REQUESTS_TIMEOUT", "20"))
+    )
     system_prompt: str = field(default_factory=load_system_prompt)
 
     def missing_key(self) -> bool:
         return not self.api_key
+
+
+def _missing_key_message() -> str:
+    return "缺少 DASHSCOPE_API_KEY。请复制 .env.example 为 .env 并填入 API Key。"
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    """不硬依赖 openai/httpx 类型：超时异常有的按类名识别，有的被包成通用错误只留消息。"""
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return True
+    if "timeout" in type(exc).__name__.lower():
+        return True
+    message = str(exc).lower()
+    return "timed out" in message or "timeout" in message or "超时" in message
+
+
+def _apply_ms_retry_defaults() -> None:
+    """ms-agent 在 import 时读取重试次数（默认各 5 次，3s 退避），断网/超时会等很久。
+
+    这里用 ``setdefault`` 默认收成 1 次；用户显式配置的环境变量仍然优先。
+    必须在 ``import ms_agent`` 之前调用（装饰器在类定义时固定 max_attempts）。
+    """
+    os.environ.setdefault("LLM_RETRY_COUNT", "1")
+    os.environ.setdefault("AGENT_RETRY_COUNT", "1")
+
+
+def _timeout_message(timeout: float) -> str:
+    return (
+        f"模型接口调用超时（超过 {timeout:g} 秒）。请检查网络后重试，"
+        "或把 .env 里的 REQUESTS_TIMEOUT 调大一些。"
+    )
+
+
+def _run_coroutine(coro: Any) -> Any:
+    """在同步接口里跑 async：无事件循环直接 asyncio.run；已有循环时放线程里跑。"""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def _last_assistant_content(messages: Any) -> str:
+    """从 MS-Agent 的 Message 列表（对象或 dict）里取最后一条 assistant 的内容。"""
+    if messages is None:
+        return ""
+    if isinstance(messages, str):
+        return messages
+    try:
+        items = list(messages)
+    except TypeError:
+        return str(messages)
+
+    answer = ""
+    for message in items:
+        if isinstance(message, dict):
+            role = message.get("role")
+            content = message.get("content")
+        else:
+            role = getattr(message, "role", None)
+            content = getattr(message, "content", None)
+        if role == "assistant" and content:
+            answer = str(content)
+    return answer
+
+
+def _visible_tools(registry: ToolRegistry) -> List[Any]:
+    """只把 6 个业务工具暴露给模型（见 BUSINESS_TOOL_NAMES 的说明）。"""
+    allowed = set(BUSINESS_TOOL_NAMES)
+    return [tool for tool in registry.all() if tool.name in allowed]
 
 
 def search_gate(registry: ToolRegistry, message: str) -> Optional[str]:
@@ -210,9 +305,7 @@ class OpenAICompatAgent(BaseAgent):
     def _get_client(self):
         if self._client is None:
             if self.config.missing_key():
-                raise AgentError(
-                    "缺少 DASHSCOPE_API_KEY。请复制 .env.example 为 .env 并填入 API Key。"
-                )
+                raise AgentError(_missing_key_message())
             try:
                 from openai import OpenAI
             except ImportError as exc:
@@ -220,14 +313,15 @@ class OpenAICompatAgent(BaseAgent):
             self._client = OpenAI(
                 api_key=self.config.api_key,
                 base_url=self.config.base_url,
+                timeout=self.config.timeout,
             )
         return self._client
 
     def available_tools(self) -> List[str]:
-        return self.registry.names()
+        return [tool.name for tool in _visible_tools(self.registry)]
 
     def _tool_schemas(self) -> List[Dict[str, Any]]:
-        """把工具转成 OpenAI function calling 的 schema。"""
+        """把 6 个业务工具转成 OpenAI function calling 的 schema。"""
         return [
             {
                 "type": "function",
@@ -237,8 +331,17 @@ class OpenAICompatAgent(BaseAgent):
                     "parameters": tool.parameters,
                 },
             }
-            for tool in self.registry.all()
+            for tool in _visible_tools(self.registry)
         ]
+
+    def _create_completion(self, client: Any, **kwargs: Any):
+        """统一发请求并把超时翻译成人话。"""
+        try:
+            return client.chat.completions.create(**kwargs)
+        except Exception as exc:  # noqa: BLE001 - 只翻译超时，其余原样抛
+            if _is_timeout_error(exc):
+                raise AgentError(_timeout_message(self.config.timeout)) from exc
+            raise
 
     def ask_with_tools(self, message: str) -> str:
         blocked = search_gate(self.registry, message)
@@ -252,7 +355,8 @@ class OpenAICompatAgent(BaseAgent):
         ]
 
         for _ in range(self.config.max_tool_rounds):
-            rsp = client.chat.completions.create(
+            rsp = self._create_completion(
+                client,
                 model=self.config.model,
                 messages=messages,
                 tools=tools if tools else None,
@@ -302,7 +406,8 @@ class OpenAICompatAgent(BaseAgent):
         ]
         messages.extend(history or [])
         messages.append({"role": "user", "content": message})
-        rsp = client.chat.completions.create(
+        rsp = self._create_completion(
+            client,
             model=self.config.model,
             messages=messages,
             temperature=self.config.temperature,
@@ -334,8 +439,64 @@ class MsAgentAgent(BaseAgent):
         self.agent_config_path = agent_config_path or os.getenv("MS_AGENT_CONFIG", "")
         self._agent = None
 
+    def _config_path(self) -> Path:
+        raw = (self.agent_config_path or "").strip()
+        if not raw:
+            return DEFAULT_MS_AGENT_CONFIG
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            path = PROJECT_ROOT / path
+        return path
+
+    def _build_ms_config(self):
+        """加载 agent.yaml，并把运行期配置（Key/模型/提示词/超时/插件）注入进去。
+
+        YAML 只存结构，不存密钥；提示词也不在 YAML 里重复抄一份——
+        统一来自 ``load_system_prompt()``（支持 ``SYSTEM_PROMPT`` 覆盖）。
+        """
+        path = self._config_path()
+        if not path.is_file():
+            raise AgentError(
+                f"找不到 MS-Agent 配置文件：{path}。"
+                "请检查 .env 里的 MS_AGENT_CONFIG（相对项目根目录）。"
+            )
+        try:
+            from ms_agent.config import Config
+        except ImportError as exc:
+            raise AgentError(
+                "未安装 ms_agent。请执行 pip install ms-agent，"
+                "或改用 backend='openai_compat'（依赖更少，推荐先用它跑通）。"
+            ) from exc
+        try:
+            cfg = Config.from_task(str(path))
+        except Exception as exc:  # noqa: BLE001 - 配置坏给出人话而不是 traceback
+            raise AgentError(f"加载 MS-Agent 配置失败（{path}）：{exc}") from exc
+
+        from omegaconf import OmegaConf
+
+        values = {
+            "llm.model": self.config.model,
+            "llm.dashscope_api_key": self.config.api_key,
+            "llm.dashscope_base_url": self.config.base_url,
+            "llm.timeout": float(self.config.timeout),
+            "llm.connect_timeout": min(10.0, float(self.config.timeout)),
+            "generation_config.temperature": float(self.config.temperature),
+            "generation_config.stream": False,
+            "prompt.system": self.config.system_prompt,
+            "personalization.enabled": False,
+            "max_chat_round": int(self.config.max_tool_rounds),
+            "tools.plugins": [str(MS_TOOLS_FILE)],
+        }
+        for key, value in values.items():
+            OmegaConf.update(cfg, key, value, merge=False)
+        return cfg
+
     def _get_agent(self):
         if self._agent is None:
+            if self.config.missing_key():
+                raise AgentError(_missing_key_message())
+            # 必须在 import ms_agent 之前设默认值：重试次数在类定义（装饰器）时固定
+            _apply_ms_retry_defaults()
             try:
                 from ms_agent import LLMAgent
             except ImportError as exc:
@@ -343,45 +504,42 @@ class MsAgentAgent(BaseAgent):
                     "未安装 ms_agent。请执行 pip install ms-agent，"
                     "或改用 backend='openai_compat'（依赖更少，推荐先用它跑通）。"
                 ) from exc
-            kwargs: Dict[str, Any] = {}
-            if self.agent_config_path:
-                kwargs["config"] = self.agent_config_path
-            self._agent = LLMAgent(**kwargs)
+            cfg = self._build_ms_config()
+            self._agent = LLMAgent(config=cfg, trust_remote_code=True)
         return self._agent
 
     def available_tools(self) -> List[str]:
-        return self.registry.names()
+        return [tool.name for tool in _visible_tools(self.registry)]
 
     def _flatten(self, result: Any) -> str:
-        """把 MS-Agent 的消息列表压成纯文本。"""
+        """把 MS-Agent 的 run() 返回值变成最终文本，并记录消息条数。"""
         if result is None:
+            logger.info("ms_agent 返回 0 条消息")
             return ""
         if isinstance(result, str):
+            logger.info("ms_agent 返回 1 条消息")
             return result
-        chunks: List[str] = []
         try:
-            for message in result:
-                content = getattr(message, "content", None)
-                if content is None and isinstance(message, dict):
-                    content = message.get("content")
-                if content:
-                    chunks.append(str(content))
+            messages = list(result)
         except TypeError:
+            logger.info("ms_agent 返回 1 条消息")
             return str(result)
-        return "\n".join(chunks) if chunks else str(result)
+        logger.info("ms_agent 返回 %d 条消息", len(messages))
+        return _last_assistant_content(messages)
 
     def ask_with_tools(self, message: str) -> str:
         blocked = search_gate(self.registry, message)
         if blocked is not None:
             return blocked
-        agent = self._get_agent()
         try:
-            import asyncio
-            result = asyncio.run(agent.run(message))
-        except RuntimeError:
-            # 已在事件循环里（例如 Streamlit 的情境）
-            import asyncio
-            result = asyncio.get_event_loop().run_until_complete(agent.run(message))
+            agent = self._get_agent()
+            result = _run_coroutine(agent.run(message))
+        except AgentError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 只翻译超时，其余原样抛
+            if _is_timeout_error(exc):
+                raise AgentError(_timeout_message(self.config.timeout)) from exc
+            raise
         return self._flatten(result)
 
     def chat(self, message: str, history: Optional[List[Dict[str, str]]] = None) -> str:
